@@ -2,6 +2,7 @@
 
 # production の migrate_apline_base_model を列変換して laravel12 へコピーする。
 # 添付情報は export/pgsql/apline_file_store_backup.sql（PostgreSQL形式）から取得する。
+# Supabase案件対応表 apline_base_id_map.csv（id,apid）を必須とし、join_idをproductionの案件IDへ変換する。
 # 使用例: bash bat/production/prod-db-copy-to-laravel12.sh
 # docker compose / docker-compose を自動判定する。いずれも使用不可なら更新前に中止する。
 # .env の APP_ENV / DATABASE_CONTAINER_NAME が必須。PGDUMP_PASSWORD は任意。
@@ -91,6 +92,8 @@ if ! flock -n 9; then
   exit 1
 fi
 INPUT_SQL=/tmp/pgsql/apline_file_store_backup.sql
+SOURCE_MAP=/tmp/pgsql/apline_base_id_map.csv
+REMAP_SQL="${PROJECT_DIRECTORY}/bat/production/prod-db-remap-file-join.sql"
 CURRENT_STEP='添付SQLファイルの確認'
 echo "$CURRENT_STEP..."
 if ! container_exec test -r "$INPUT_SQL"; then
@@ -100,6 +103,19 @@ if ! container_exec test -r "$INPUT_SQL"; then
 fi
 if ! container_exec test -s "$INPUT_SQL"; then
   echo "添付SQLが空です: $INPUT_SQL。DB更新・サービス停止は実行していません。" >&2
+  exit 1
+fi
+if ! container_exec test -r "$SOURCE_MAP" || ! container_exec test -s "$SOURCE_MAP"; then
+  echo "Supabase案件対応表がありません: $SOURCE_MAP（ヘッダー id,apid のCSV）。DB更新・サービス停止は実行していません。" >&2
+  exit 1
+fi
+if [ ! -r "$REMAP_SQL" ]; then
+  echo "関連ID変換SQLを読み込めません: $REMAP_SQL" >&2
+  exit 1
+fi
+MAP_HEADER=$(container_exec head -n 1 "$SOURCE_MAP")
+if [ "${MAP_HEADER%$'\r'}" != 'id,apid' ]; then
+  echo "Supabase案件対応表のヘッダーは id,apid にしてください。" >&2
   exit 1
 fi
 # 元DBとコピー先DBへの接続を更新前に確認する。
@@ -153,11 +169,22 @@ trap 'exit 143' TERM
 # 添付SQLは更新先へ直接読み込まず、一意な検証DBで確認する。
 CURRENT_STEP='検証DBでの添付SQL読み込みとコピー元データの出力'
 container_exec cp -- "$INPUT_SQL" "$WORK_DIRECTORY/input.sql"
+container_exec cp -- "$SOURCE_MAP" "$WORK_DIRECTORY/source-base-map.csv"
+docker exec -i "$DATABASE_CONTAINER_ID" tee "$WORK_DIRECTORY/remap.sql" < "$REMAP_SQL" > /dev/null
 psql_admin -c "CREATE DATABASE \"$VALIDATION_DB\" TEMPLATE template0;"
 VALIDATION_CREATED=true
 container_exec psql -X -w -U postgres -d "$VALIDATION_DB" -v ON_ERROR_STOP=1 -f "$WORK_DIRECTORY/input.sql"
 container_exec psql -X -w -U postgres -d production -v ON_ERROR_STOP=1 \
   -c "\copy (SELECT id, apid, title, status_id, organization, responsible, work_content, surveyresults, dealanswer, reception, work_start_time, work_end_time, occurrencedate, customerimpact, correspondingnote, created_at, updated_at, mailflag, acceptance_id, slipissuance_id, itemupdater_id, request_category_id, classification_id, severity_id, business_id, emergency_id, impact_id, priority_id, cause_id, deal_id, subsystem_id FROM public.migrate_apline_base_model) TO '$WORK_DIRECTORY/base.csv' WITH (FORMAT csv, HEADER true)"
+CURRENT_STEP='添付join_idの案件番号による変換・検証'
+container_exec psql -X -w -U postgres -d production -v ON_ERROR_STOP=1 \
+  -c "\copy (SELECT id, apid FROM public.migrate_apline_base_model) TO '$WORK_DIRECTORY/target-base-map.csv' WITH (FORMAT csv, HEADER true)"
+container_exec psql -X -w -U postgres -d "$VALIDATION_DB" -v ON_ERROR_STOP=1 --single-transaction \
+  -c 'CREATE TEMP TABLE source_base_map (id bigint PRIMARY KEY, apid text); CREATE TEMP TABLE target_base_map (id bigint PRIMARY KEY, apid text);' \
+  -c "\copy source_base_map FROM '$WORK_DIRECTORY/source-base-map.csv' WITH (FORMAT csv, HEADER true)" \
+  -c "\copy target_base_map FROM '$WORK_DIRECTORY/target-base-map.csv' WITH (FORMAT csv, HEADER true)" \
+  -f "$WORK_DIRECTORY/remap.sql" \
+  -c "\copy (SELECT file_id, old_join_id, apid, new_join_id FROM file_join_candidates ORDER BY file_id) TO '$WORK_DIRECTORY/file-join-map.csv' WITH (FORMAT csv, HEADER true)"
 container_exec psql -X -w -U postgres -d "$VALIDATION_DB" -v ON_ERROR_STOP=1 \
   -c "\copy (SELECT id, folder, file_path, file_name, ext, size, md5_hash, join_id, download_key, temp_key, created_at, updated_at, deleted_at, content_type FROM public.apline_file_store) TO '$WORK_DIRECTORY/files.csv' WITH (FORMAT csv, HEADER true)"
 cat > "$LOCAL_WORK/update.sql" <<SQL
@@ -166,6 +193,13 @@ CREATE TEMP TABLE stage_base ON COMMIT DROP AS SELECT id, ticket_number, title, 
 CREATE TEMP TABLE stage_files ON COMMIT DROP AS SELECT id, folder, file_path, file_name, ext, size, md5_hash, join_id, download_key, temp_key, created_at, updated_at, deleted_at, content_type FROM public.l12_apline_file_store WITH NO DATA;
 \copy stage_base FROM '$WORK_DIRECTORY/base.csv' WITH (FORMAT csv, HEADER true)
 \copy stage_files FROM '$WORK_DIRECTORY/files.csv' WITH (FORMAT csv, HEADER true)
+DO \$\$
+BEGIN
+  IF EXISTS (SELECT 1 FROM stage_files f WHERE f.join_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM stage_base b WHERE b.id=f.join_id)) THEN
+    RAISE EXCEPTION '変換後の添付join_idにコピー対象の案件がありません';
+  END IF;
+END \$\$;
 SET CONSTRAINTS ALL DEFERRED;
 LOCK TABLE public.l12_apline_base_model, public.l12_apline_file_store IN EXCLUSIVE MODE;
 INSERT INTO public.l12_apline_base_model (id, ticket_number, title, status_id, customer_organization, customer_contact_name, reception_content, investigation_result, resolution_content, received_at, started_at, resolved_at, occurred_at, customer_impact, remediation_note, created_at, updated_at, is_received_by_email, accepted_by_user_id, created_by_user_id, updated_by_user_id, request_type_id, failure_component_id, severity_id, business_system_id, emergency_id, impact_id, priority_id, cause_id, resolution_type_id, subsystem_id) OVERRIDING SYSTEM VALUE SELECT * FROM stage_base WHERE true ON CONFLICT (id) DO UPDATE SET ticket_number=EXCLUDED.ticket_number, title=EXCLUDED.title, status_id=EXCLUDED.status_id, customer_organization=EXCLUDED.customer_organization, customer_contact_name=EXCLUDED.customer_contact_name, reception_content=EXCLUDED.reception_content, investigation_result=EXCLUDED.investigation_result, resolution_content=EXCLUDED.resolution_content, received_at=EXCLUDED.received_at, started_at=EXCLUDED.started_at, resolved_at=EXCLUDED.resolved_at, occurred_at=EXCLUDED.occurred_at, customer_impact=EXCLUDED.customer_impact, remediation_note=EXCLUDED.remediation_note, created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at, is_received_by_email=EXCLUDED.is_received_by_email, accepted_by_user_id=EXCLUDED.accepted_by_user_id, created_by_user_id=EXCLUDED.created_by_user_id, updated_by_user_id=EXCLUDED.updated_by_user_id, request_type_id=EXCLUDED.request_type_id, failure_component_id=EXCLUDED.failure_component_id, severity_id=EXCLUDED.severity_id, business_system_id=EXCLUDED.business_system_id, emergency_id=EXCLUDED.emergency_id, impact_id=EXCLUDED.impact_id, priority_id=EXCLUDED.priority_id, cause_id=EXCLUDED.cause_id, resolution_type_id=EXCLUDED.resolution_type_id, subsystem_id=EXCLUDED.subsystem_id;
